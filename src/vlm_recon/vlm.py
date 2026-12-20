@@ -83,15 +83,34 @@ def get_embed_tokens(vlm_model: nn.Module) -> nn.Embedding:
     return text_model.get_input_embeddings()
 
 
-def _extract_image_feature_tensor(raw_output: Any, batch_size: int) -> torch.Tensor:
+def _extract_image_feature_tensor(
+    raw_output: Any,
+    batch_size: int,
+    vlm_model: nn.Module | None = None,
+) -> torch.Tensor:
     if isinstance(raw_output, torch.Tensor):
         feats = raw_output
+    elif hasattr(raw_output, "pooler_output") and raw_output.pooler_output is not None:
+        feats = raw_output.pooler_output
     elif isinstance(raw_output, (tuple, list)):
         feats = raw_output[0]
     elif hasattr(raw_output, "last_hidden_state"):
         feats = raw_output.last_hidden_state
     else:
         raise TypeError(f"Unexpected get_image_features output type: {type(raw_output)}")
+
+    if isinstance(feats, (tuple, list)):
+        feats = torch.stack(list(feats), dim=0)
+
+    # If we received raw vision encoder hidden states (e.g. B, 1024, 768), run connector
+    if feats.shape[-1] != VLM_HIDDEN_SIZE and vlm_model is not None:
+        connector = None
+        if hasattr(vlm_model, "model") and hasattr(vlm_model.model, "connector"):
+            connector = vlm_model.model.connector
+        elif hasattr(vlm_model, "connector"):
+            connector = vlm_model.connector
+        if connector is not None:
+            feats = connector(feats)
 
     if feats.ndim == 2:
         feats = feats.view(batch_size, -1, feats.shape[-1])
@@ -182,7 +201,7 @@ def extract_and_cache_vision_features(
             else:
                 raise AttributeError("Loaded SmolVLM model has no `get_image_features` method.")
 
-            feats = _extract_image_feature_tensor(raw, batch_size=len(pil_batch))
+            feats = _extract_image_feature_tensor(raw, batch_size=len(pil_batch), vlm_model=model)
             chunks.append(feats.to(dtype=torch.bfloat16 if dtype == torch.bfloat16 else torch.float16).cpu())
 
         result[f"{split_name}_vision_features"] = torch.cat(chunks, dim=0)
