@@ -393,3 +393,96 @@ def extract_and_cache_fixed_query_outputs(
         cache_path,
     )
     return outputs_by_split, elapsed
+
+
+@torch.no_grad()
+def extract_and_cache_llm_image_positions(
+    vision_cache: dict[str, Any],
+    model_source: str,
+    cache_dir: str | Path,
+    device: torch.device,
+    num_queries: int = 16,
+    layer_index: int = -1,
+    precision: str = "bf16",
+    batch_size: int = 32,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Stage 5.1 (H16): Extract the 64 original image positions after frozen LLM layers.
+
+    Also performs a causal-mask invariance check by replacing queries with random noise
+    on a test batch and confirming the 64 image-position outputs do not change.
+    """
+    layer_tag = f"L{layer_index}" if layer_index > 0 else "Llast"
+    cache_path = Path(cache_dir) / f"llm_image_positions_{layer_tag}.pt"
+    if cache_path.exists():
+        payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+        return payload["outputs"], payload["meta"]
+
+    t0 = time.perf_counter()
+    vlm_model, processor = load_smolvlm_and_processor(
+        model_source, device=device, precision=precision
+    )
+    query_encoder = SmolVLMQueryEncoder(
+        vlm_model=vlm_model,
+        processor=processor,
+        num_queries=num_queries,
+        trainable_queries=False,
+        layer_index=layer_index,
+    ).to(device)
+    query_encoder.eval()
+
+    prefix_len = len(query_encoder.prefix_ids)
+    want_intermediate = (
+        layer_index > 0 and layer_index < query_encoder.num_layers
+    )
+
+    def _forward_image_positions(vis_batch: torch.Tensor, custom_queries: torch.Tensor | None = None) -> torch.Tensor:
+        bsz = vis_batch.shape[0]
+        llm_dtype = query_encoder.prefix_embeds.dtype
+        prefix = query_encoder.prefix_embeds.unsqueeze(0).expand(bsz, -1, -1)
+        vis = vis_batch.to(device=device, dtype=llm_dtype)
+        suffix = query_encoder.suffix_embeds.unsqueeze(0).expand(bsz, -1, -1)
+        q_src = query_encoder.queries if custom_queries is None else custom_queries
+        q = q_src.to(device=device, dtype=llm_dtype).unsqueeze(0).expand(bsz, -1, -1)
+        inputs_embeds = torch.cat([prefix, vis, suffix, q], dim=1)
+        attention_mask = torch.ones((bsz, inputs_embeds.shape[1]), dtype=torch.long, device=device)
+        outputs = query_encoder.text_model(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            use_cache=False,
+            output_hidden_states=want_intermediate,
+            return_dict=True,
+        )
+        hidden = outputs.hidden_states[layer_index] if want_intermediate else outputs.last_hidden_state
+        return hidden[:, prefix_len : prefix_len + NUM_VISION_TOKENS, :].to(dtype=torch.float32)
+
+    # Causal mask invariance check: swap queries with random vectors and verify image positions are unchanged
+    test_vis = vision_cache["val_vision_features"][:4]
+    out_orig = _forward_image_positions(test_vis)
+    rand_q = torch.randn_like(query_encoder.queries) * 2.0
+    out_rand = _forward_image_positions(test_vis, custom_queries=rand_q)
+    causal_max_diff = float((out_orig - out_rand).abs().max().item())
+
+    outputs_by_split: dict[str, torch.Tensor] = {}
+    for split_name in ("train", "val", "holdout"):
+        vis = vision_cache[f"{split_name}_vision_features"]
+        chunks: list[torch.Tensor] = []
+        for start in tqdm(
+            range(0, vis.shape[0], batch_size),
+            desc=f"H16 LLM image positions ({split_name}, {layer_tag})",
+        ):
+            out = _forward_image_positions(vis[start : start + batch_size])
+            chunks.append(out.to(dtype=torch.bfloat16 if precision == "bf16" else torch.float16).cpu())
+        outputs_by_split[split_name] = torch.cat(chunks, dim=0)
+
+    elapsed = time.perf_counter() - t0
+    meta = {
+        "layer_index": layer_index,
+        "layer_tag": layer_tag,
+        "prefix_len": prefix_len,
+        "num_vision_tokens": NUM_VISION_TOKENS,
+        "causal_mask_max_abs_diff": causal_max_diff,
+        "cache_seconds": round(elapsed, 3),
+    }
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    torch.save({"outputs": outputs_by_split, "meta": meta}, cache_path)
+    return outputs_by_split, meta

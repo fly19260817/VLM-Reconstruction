@@ -49,12 +49,54 @@ def build_same_class_cyclic_permutation(labels: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(perm)
 
 
+def build_same_class_derangement(labels: torch.Tensor, seed: int) -> torch.Tensor:
+    """Random same-class permutation with no fixed points (perm[i] != i)."""
+    labels_np = labels.cpu().numpy()
+    rng = np.random.default_rng(seed)
+    perm = np.arange(len(labels_np), dtype=np.int64)
+    for cls in np.unique(labels_np):
+        idx = np.where(labels_np == cls)[0]
+        n = len(idx)
+        if n <= 1:
+            continue
+        # Rejection sampling for exact uniform derangement
+        while True:
+            cand = rng.permutation(idx)
+            if not np.any(cand == idx):
+                perm[idx] = cand
+                break
+    return torch.from_numpy(perm)
+
+
+def build_color_matched_mismatch_permutation(
+    targets: torch.Tensor,
+    labels: torch.Tensor,
+) -> torch.Tensor:
+    """For each target image, pick the nearest OTHER image in the SAME class by global RGB mean."""
+    rgb_means = targets.detach().to(dtype=torch.float32, device="cpu").mean(dim=(2, 3)).numpy()  # (N, 3)
+    labels_np = labels.detach().cpu().numpy()
+    perm = np.arange(len(labels_np), dtype=np.int64)
+
+    for cls in np.unique(labels_np):
+        idx = np.where(labels_np == cls)[0]
+        if len(idx) <= 1:
+            continue
+        cls_means = rgb_means[idx]  # (n_c, 3)
+        # Pairwise squared Euclidean distance
+        diff = cls_means[:, None, :] - cls_means[None, :, :]
+        dist2 = np.sum(diff * diff, axis=-1)
+        np.fill_diagonal(dist2, np.inf)
+        nearest_local = np.argmin(dist2, axis=1)
+        perm[idx] = idx[nearest_local]
+    return torch.from_numpy(perm)
+
+
 def evaluate_reconstructions(
     preds: torch.Tensor,
     targets: torch.Tensor,
     labels: torch.Tensor,
 ) -> dict[str, Any]:
-    """Compute full suite of per-image and aggregate metrics."""
+    """Compute full suite of per-image and aggregate metrics (incl. color-matched & 5x derangement)."""
     preds_f = preds.detach().to(dtype=torch.float32, device="cpu").clamp(0.0, 1.0)
     targets_f = targets.detach().to(dtype=torch.float32, device="cpu").clamp(0.0, 1.0)
     labels_cpu = labels.detach().cpu()
@@ -63,6 +105,7 @@ def evaluate_reconstructions(
     lowfreq_psnr_vec = per_image_lowfreq_psnr(preds_f, targets_f, grid_size=16)
     mae_vec = per_image_mae(preds_f, targets_f)
 
+    # 1. Primary same-class cyclic mismatch
     perm = build_same_class_cyclic_permutation(labels_cpu)
     mismatch_preds = preds_f[perm]
     mismatch_psnr_vec = per_image_psnr(mismatch_preds, targets_f)
@@ -70,6 +113,18 @@ def evaluate_reconstructions(
     wins = psnr_vec > mismatch_psnr_vec
     win_count = int(wins.sum().item())
     total = int(len(psnr_vec))
+
+    # 2. Robustness: 5 independent same-class derangements (reported separately)
+    derang_rates: list[float] = []
+    for d_seed in (2001, 2002, 2003, 2004, 2005):
+        d_perm = build_same_class_derangement(labels_cpu, seed=d_seed)
+        d_psnr = per_image_psnr(preds_f[d_perm], targets_f)
+        derang_rates.append(float((psnr_vec > d_psnr).float().mean().item()))
+
+    # 3. Harder color-matched same-class mismatch
+    cm_perm = build_color_matched_mismatch_permutation(targets_f, labels_cpu)
+    cm_psnr_vec = per_image_psnr(preds_f[cm_perm], targets_f)
+    cm_win_count = int((psnr_vec > cm_psnr_vec).sum().item())
 
     return {
         "psnr_mean": float(psnr_vec.mean().item()),
@@ -80,11 +135,18 @@ def evaluate_reconstructions(
         "win_count": win_count,
         "total_samples": total,
         "win_rate": float(win_count / max(1, total)),
+        "derangement_5x_win_rates": derang_rates,
+        "derangement_5x_win_rate_mean": float(np.mean(derang_rates)),
+        "color_match_psnr_mean": float(cm_psnr_vec.mean().item()),
+        "color_match_margin_mean": float((psnr_vec - cm_psnr_vec).mean().item()),
+        "color_match_win_count": cm_win_count,
+        "color_match_win_rate": float(cm_win_count / max(1, total)),
         "per_image": {
             "psnr": psnr_vec.numpy().tolist(),
             "lowfreq_psnr_16": lowfreq_psnr_vec.numpy().tolist(),
             "rgb_mae": mae_vec.numpy().tolist(),
             "mismatch_psnr": mismatch_psnr_vec.numpy().tolist(),
+            "color_match_psnr": cm_psnr_vec.numpy().tolist(),
         },
     }
 
