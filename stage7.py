@@ -153,13 +153,13 @@ def _get_vision_and_connector(vlm_model):
 
 
 def _pixel_shuffle_cpre(vout: torch.Tensor, connector) -> torch.Tensor:
-    """Run native connector.pixel_shuffle(vout) -> (B, 64, 12288)."""
+    """Run native connector.pixel_shuffle(vout, scale_factor=connector.scale_factor) -> (B, 64, 12288)."""
+    sf = getattr(connector, "scale_factor", 4)
     if hasattr(connector, "pixel_shuffle"):
-        return connector.pixel_shuffle(vout)
+        return connector.pixel_shuffle(vout, scale_factor=sf)
     # Fallback manual scale_factor=4 shuffle
     bsz, seq, dim = vout.shape
     side = int(seq ** 0.5)
-    sf = getattr(connector, "scale_factor", 4)
     x = vout.view(bsz, side, side, dim)
     x = x.view(bsz, side, side // sf, dim * sf)
     x = x.permute(0, 2, 1, 3).contiguous()
