@@ -224,4 +224,5 @@ __marimo__/
 
 # Local experiment artifacts (models, datasets, caches, runs)
 artifacts/
+artifacts_qwen/
 
