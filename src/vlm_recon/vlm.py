@@ -100,7 +100,7 @@ def _extract_image_feature_tensor(
         raise TypeError(f"Unexpected get_image_features output type: {type(raw_output)}")
 
     if isinstance(feats, (tuple, list)):
-        feats = torch.stack(list(feats), dim=0)
+        feats = torch.cat([t.reshape(-1, t.shape[-1]) for t in feats], dim=0)
 
     # If we received raw vision encoder hidden states (e.g. B, 1024, 768), run connector
     if feats.shape[-1] != VLM_HIDDEN_SIZE and vlm_model is not None:
@@ -112,11 +112,11 @@ def _extract_image_feature_tensor(
         if connector is not None:
             feats = connector(feats)
 
-    if feats.ndim == 2:
-        feats = feats.view(batch_size, -1, feats.shape[-1])
-    elif feats.ndim == 4:
-        # (B, num_images=1, seq, dim) -> (B, seq, dim)
-        feats = feats.view(batch_size, -1, feats.shape[-1])
+    if (
+        feats.shape[-1] == VLM_HIDDEN_SIZE
+        and feats.numel() == batch_size * NUM_VISION_TOKENS * VLM_HIDDEN_SIZE
+    ):
+        feats = feats.reshape(batch_size, NUM_VISION_TOKENS, VLM_HIDDEN_SIZE)
 
     if feats.shape != (batch_size, NUM_VISION_TOKENS, VLM_HIDDEN_SIZE):
         raise ValueError(
