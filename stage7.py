@@ -230,11 +230,9 @@ def run_section3_checks(
 
     # Flatten (B, num_images, C, H, W) -> (B*num_images, C, H, W) for vision_model
     pv_flat = pv.view(-1, *pv.shape[-3:])
-    if pam is not None:
-        pam_flat = pam.view(-1, *pam.shape[-2:])
-        v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=pam_flat, output_hidden_states=True)
-    else:
-        v_out = vision_model(pixel_values=pv_flat, output_hidden_states=True)
+    patch_grid = pv_flat.shape[-1] // getattr(vision_model.config, "patch_size", 16)
+    patch_mask = torch.ones((pv_flat.shape[0], patch_grid, patch_grid), dtype=torch.bool, device=device)
+    v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=patch_mask, output_hidden_states=True)
 
     vout_tensor = v_out.last_hidden_state  # (1, 1024, 768)
     cpre = _pixel_shuffle_cpre(vout_tensor, connector)  # (1, 64, 12288)
@@ -316,13 +314,10 @@ def extract_vit_and_cpre_streaming(
         pil_batch = _prepare_single_view_512_pil(imgs_tr[start:end])
         proc_out = image_processor(images=pil_batch, do_image_splitting=False, return_tensors="pt")
         pv = proc_out["pixel_values"].to(device=device, dtype=dtype)
-        pam = proc_out.get("pixel_attention_mask")
         pv_flat = pv.view(-1, *pv.shape[-3:])
-        if pam is not None:
-            pam_flat = pam.to(device=device).view(-1, *pam.shape[-2:])
-            v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=pam_flat, output_hidden_states=True)
-        else:
-            v_out = vision_model(pixel_values=pv_flat, output_hidden_states=True)
+        patch_grid = pv_flat.shape[-1] // getattr(vision_model.config, "patch_size", 16)
+        patch_mask = torch.ones((pv_flat.shape[0], patch_grid, patch_grid), dtype=torch.bool, device=device)
+        v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=patch_mask, output_hidden_states=True)
 
         hs = v_out.hidden_states  # len 13: hs[0]=E0, hs[3]=E3, hs[6]=E6, hs[12]=E12
         vit_feats["E0"]["train"].append(_avg_32x32_to_8x8(hs[0]).to(torch.float16).cpu())
@@ -398,13 +393,10 @@ def extract_vit_and_cpre_streaming(
         pil_batch = _prepare_single_view_512_pil(imgs_tr[start:end])
         proc_out = image_processor(images=pil_batch, do_image_splitting=False, return_tensors="pt")
         pv = proc_out["pixel_values"].to(device=device, dtype=dtype)
-        pam = proc_out.get("pixel_attention_mask")
         pv_flat = pv.view(-1, *pv.shape[-3:])
-        if pam is not None:
-            pam_flat = pam.to(device=device).view(-1, *pam.shape[-2:])
-            v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=pam_flat, output_hidden_states=False)
-        else:
-            v_out = vision_model(pixel_values=pv_flat, output_hidden_states=False)
+        patch_grid = pv_flat.shape[-1] // getattr(vision_model.config, "patch_size", 16)
+        patch_mask = torch.ones((pv_flat.shape[0], patch_grid, patch_grid), dtype=torch.bool, device=device)
+        v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=patch_mask, output_hidden_states=False)
         cpre = _pixel_shuffle_cpre(v_out.last_hidden_state, connector)
         # Cpre-PCA projection
         z_pca = (cpre.to(torch.float32) - pca_mean_1d) @ pca_basis  # (B, 64, 576)
@@ -424,13 +416,10 @@ def extract_vit_and_cpre_streaming(
         pil_batch = _prepare_single_view_512_pil(imgs_va[start:end])
         proc_out = image_processor(images=pil_batch, do_image_splitting=False, return_tensors="pt")
         pv = proc_out["pixel_values"].to(device=device, dtype=dtype)
-        pam = proc_out.get("pixel_attention_mask")
         pv_flat = pv.view(-1, *pv.shape[-3:])
-        if pam is not None:
-            pam_flat = pam.to(device=device).view(-1, *pam.shape[-2:])
-            v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=pam_flat, output_hidden_states=True)
-        else:
-            v_out = vision_model(pixel_values=pv_flat, output_hidden_states=True)
+        patch_grid = pv_flat.shape[-1] // getattr(vision_model.config, "patch_size", 16)
+        patch_mask = torch.ones((pv_flat.shape[0], patch_grid, patch_grid), dtype=torch.bool, device=device)
+        v_out = vision_model(pixel_values=pv_flat, patch_attention_mask=patch_mask, output_hidden_states=True)
 
         hs = v_out.hidden_states
         vit_feats["E0"]["val"].append(_avg_32x32_to_8x8(hs[0]).to(torch.float16).cpu())
