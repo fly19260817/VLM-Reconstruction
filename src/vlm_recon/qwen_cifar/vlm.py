@@ -280,3 +280,94 @@ def extract_and_cache_split_features(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, cache_path)
     return payload
+
+
+@torch.no_grad()
+def extract_and_cache_multilayer_features(
+    wrapper: Qwen3VLQueryWrapper,
+    images_u8: torch.Tensor,
+    cache_path: Path,
+    layers: tuple[int, ...] = (9, 18, 27, 36),
+    batch_size: int = 16,
+) -> dict[str, Any]:
+    """Section 10.1 & 3.2: single-pass extraction of Query (16x2560) and pooled image-pos (16x2560)
+    at layers 9, 18, 27, 36 (pre-final-RMSNorm) plus 36_post (after final RMSNorm).
+    """
+    if cache_path.exists():
+        return torch.load(cache_path, map_location="cpu", weights_only=False)
+
+    t0 = time.perf_counter()
+    n = images_u8.shape[0]
+    dev = wrapper.prefix_embeds_base.device
+    llm_dtype = wrapper.prefix_embeds_base.dtype
+
+    keys = [f"L{l}_pre" for l in layers] + ["L36_post"]
+    q_buckets: dict[str, list[torch.Tensor]] = {k: [] for k in keys}
+    e_buckets: dict[str, list[torch.Tensor]] = {k: [] for k in keys}
+
+    # Capture block-36 residual stream BEFORE final RMSNorm via forward hook on last layer
+    last_layer = wrapper.language_model.layers[-1]
+    captured_pre_norm: list[torch.Tensor] = []
+
+    def _hook(_mod, _inp, out):
+        h = out[0] if isinstance(out, tuple) else out
+        captured_pre_norm.append(h.detach())
+
+    handle = last_layer.register_forward_hook(_hook)
+    wrapper.eval()
+    try:
+        for start in tqdm(range(0, n, batch_size), desc=f"Qwen3-VL multilayer ({cache_path.stem})"):
+            end = min(start + batch_size, n)
+            img_emb, ds_list = wrapper.encode_vision_batch(images_u8[start:end])
+            bsz = end - start
+
+            prefix = wrapper.prefix_embeds_base.expand(bsz, -1, -1).clone()
+            img_mask_prefix = wrapper.visual_pos_mask_1[:, : wrapper.prefix_len].expand(bsz, -1)
+            prefix[img_mask_prefix] = img_emb.to(device=dev, dtype=llm_dtype).reshape(-1, QWEN_HIDDEN_SIZE)
+
+            q = wrapper.queries.to(dtype=llm_dtype).unsqueeze(0).expand(bsz, -1, -1)
+            inputs_embeds = torch.cat([prefix, q], dim=1)
+            attention_mask = torch.ones((bsz, wrapper.total_len), dtype=torch.long, device=dev)
+            position_ids = wrapper.position_ids_1.expand(-1, bsz, -1).contiguous()
+            visual_pos_masks = wrapper.visual_pos_mask_1.expand(bsz, -1).contiguous()
+            q_mask = wrapper.query_pos_mask_1.expand(bsz, -1)
+            ds_flat = [ds.to(device=dev, dtype=llm_dtype).reshape(-1, QWEN_HIDDEN_SIZE) for ds in ds_list]
+
+            captured_pre_norm.clear()
+            outputs = wrapper.language_model(
+                input_ids=None,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                inputs_embeds=inputs_embeds,
+                visual_pos_masks=visual_pos_masks,
+                deepstack_visual_embeds=ds_flat,
+                use_cache=False,
+                output_hidden_states=True,
+                return_dict=True,
+            )
+            hs = outputs.hidden_states  # hs[0]=embed, hs[k]=after layer k (for k<36); hs[-1]=last_hidden_state
+
+            for l in layers:
+                h_l = captured_pre_norm[0] if l == len(wrapper.language_model.layers) else hs[l]
+                q_l = h_l[q_mask].view(bsz, wrapper.num_queries, QWEN_HIDDEN_SIZE)
+                e_l = pool_8x8_to_4x4(h_l[visual_pos_masks].view(bsz, 64, QWEN_HIDDEN_SIZE).to(torch.float32))
+                q_buckets[f"L{l}_pre"].append(q_l.to(torch.bfloat16).cpu())
+                e_buckets[f"L{l}_pre"].append(e_l.to(torch.bfloat16).cpu())
+
+            last_h = outputs.last_hidden_state
+            q_buckets["L36_post"].append(last_h[q_mask].view(bsz, wrapper.num_queries, QWEN_HIDDEN_SIZE).to(torch.bfloat16).cpu())
+            e_buckets["L36_post"].append(
+                pool_8x8_to_4x4(last_h[visual_pos_masks].view(bsz, 64, QWEN_HIDDEN_SIZE).to(torch.float32)).to(torch.bfloat16).cpu()
+            )
+    finally:
+        handle.remove()
+
+    payload = {
+        "keys": keys,
+        "q_feats": {k: torch.cat(v, dim=0) for k, v in q_buckets.items()},
+        "e_feats": {k: torch.cat(v, dim=0) for k, v in e_buckets.items()},
+        "cache_seconds": round(time.perf_counter() - t0, 2),
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, cache_path)
+    return payload

@@ -36,6 +36,7 @@ from vlm_recon.qwen_cifar.models import GroupAAutoencoder, QwenReadoutModel
 from vlm_recon.qwen_cifar.vlm import (
     QWEN3_VL_MODEL_ID,
     Qwen3VLQueryWrapper,
+    extract_and_cache_multilayer_features,
     extract_and_cache_split_features,
     init_query_table,
     load_qwen3_vl,
@@ -694,10 +695,76 @@ def run_p1_or_p2(
     print(f"\n[{stage}] Report saved to {out_dir / f'qwen_cifar_{stage}_s{seed}_report.json'}")
 
 
+def run_layers_probe(
+    split_stage: str = "p1",
+    work_dir: str | Path = "artifacts_qwen",
+    seed: int = 17,
+    cache_bs: int = 16,
+) -> None:
+    """Section 10.1: Intermediate layer probe (layers 9, 18, 27, 36_pre, 36_post) for fixed Query & image positions."""
+    assert split_stage in ("p1", "p2")
+    device = get_device()
+    base = Path(work_dir).resolve()
+    out_dir = base / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    splits = load_cifar10_splits(work_dir)
+    tr_pack, va_pack = splits[f"{split_stage}_train"], splits[f"{split_stage}_val"]
+    tr_u8, tr_lbl = tr_pack["images"], tr_pack["labels"]
+    va_u8, va_lbl = va_pack["images"], va_pack["labels"]
+    tr_f32, va_f32 = _images_u8_to_f32(tr_u8), _images_u8_to_f32(va_u8)
+
+    tr_cpath = base / "cache" / f"{split_stage}_layers_train_s{seed}.pt"
+    va_cpath = base / "cache" / f"{split_stage}_layers_val_s{seed}.pt"
+    if not (tr_cpath.exists() and va_cpath.exists()):
+        init_q = init_query_table(16, 2560, seed=seed)
+        vlm_model, processor = load_qwen3_vl(QWEN3_VL_MODEL_ID, device=device, gradient_checkpointing=False)
+        wrapper = Qwen3VLQueryWrapper(vlm_model, processor, init_q, trainable_queries=False).to(device)
+        tr_ml = extract_and_cache_multilayer_features(wrapper, tr_u8, tr_cpath, batch_size=cache_bs)
+        va_ml = extract_and_cache_multilayer_features(wrapper, va_u8, va_cpath, batch_size=cache_bs)
+        del wrapper, vlm_model
+        torch.cuda.empty_cache()
+    else:
+        tr_ml = torch.load(tr_cpath, map_location="cpu", weights_only=False)
+        va_ml = torch.load(va_cpath, map_location="cpu", weights_only=False)
+
+    s1_epochs = 40 if split_stage == "p1" else 100
+    s1_warmup = 2 if split_stage == "p1" else 5
+    s1_patience = 10 if split_stage == "p1" else 15
+
+    seed_everything(seed)
+    base_init = copy.deepcopy(QwenReadoutModel().state_dict())
+
+    results: dict[str, Any] = {}
+    print(f"\n=== Section 10.1 Layer Probe ({split_stage.upper()}, Seed={seed}) ===")
+    print("| Branch | Layer | Best Ep | PSNR ↑ | SSIM ↑ | MAE ↓ | R ↑ | Win Rate ↑ |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|")
+
+    for branch, feat_key in (("Fixed-Query (C0)", "q_feats"), ("LLM-VisPos (E)", "e_feats")):
+        for lk in tr_ml["keys"]:
+            m = QwenReadoutModel().to(device)
+            m.load_state_dict(copy.deepcopy(base_init))
+            r = _train_stage1_cached(
+                f"{branch}_{lk}", m, tr_ml[feat_key][lk], tr_f32, tr_lbl, va_ml[feat_key][lk], va_f32, va_lbl,
+                epochs=s1_epochs, warmup_epochs=s1_warmup, patience=s1_patience, seed=seed, device=device,
+            )
+            vm = r["val_metrics"]
+            results[f"{feat_key}_{lk}"] = {k: v for k, v in r.items() if k not in ("best_state", "preds", "latents", "per_image")}
+            print(
+                f"| {branch} | {lk} | {r['best_epoch']} | {vm['psnr']:.2f} | {vm['ssim']:.4f} "
+                f"| {vm['mae']:.4f} | {vm['ratio_r']:.3f} | {100.0*vm['win_rate']:.1f}% |"
+            )
+
+    out_path = out_dir / f"qwen_cifar_layers_{split_stage}_s{seed}.json"
+    save_json(out_path, {"split_stage": split_stage, "seed": seed, "results": results})
+    print(f"\n[layers] Saved to {out_path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Qwen3-VL-4B x CIFAR-10 experiment runner.")
-    parser.add_argument("stage", choices=["p0", "p1", "p2"])
+    parser.add_argument("stage", choices=["p0", "p1", "p2", "layers"])
     parser.add_argument("--work-dir", type=str, default="artifacts_qwen")
+    parser.add_argument("--split-stage", type=str, default="p1", choices=["p1", "p2"], help="Used by `layers`.")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--micro-bs", type=int, default=4)
     parser.add_argument("--cache-bs", type=int, default=16)
@@ -706,6 +773,8 @@ def main() -> None:
 
     if args.stage == "p0":
         run_p0(args.work_dir, seed=args.seed, micro_bs=args.micro_bs)
+    elif args.stage == "layers":
+        run_layers_probe(args.split_stage, work_dir=args.work_dir, seed=args.seed, cache_bs=args.cache_bs)
     else:
         run_p1_or_p2(
             args.stage,
